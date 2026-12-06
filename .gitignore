@@ -19,9 +19,6 @@ benchmarks/reports/
 .copilot/
 .gemini/
 .kimi-code/
-/.agentflow/transactions/
-.meshloop/
-.meshloop-worktrees/
 
 # graphify knowledge-graph output (regenerated)
 graphify-out/

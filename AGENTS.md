@@ -86,7 +86,7 @@ When harvesting context:
   - The hook echoes an inbound `TRACEPARENT` and a safe `TRACESTATE` on PreToolUse. It does not mint `00-{trace}-{span}-01`, because it does not parse the hook payload and it does not wait for the daemon.
 
 ### 3.5 Local Runtime & Station Installation Contract
-Ao alterar cliente, daemon, IPC, hooks, adaptadores CLI/desktop, instalação, atualização ou ativação de builds locais, leia e cumpra [`docs/local-runtime-contract.md`](file:///C:/Users/samue/code/agent-otel-bridge/docs/local-runtime-contract.md). Valide as superfícies afetadas e registre separadamente testes do candidato e da instalação ativa.
+Before changing client, daemon, IPC, hooks, harness adapters, installation, updates, or activation, read the [local runtime contract](docs/local-runtime-contract.md). Verify the affected surfaces and record candidate and installed-runtime evidence separately.
 * **Canonical Path**: Always project absolute `%LOCALAPPDATA%\agent-otel-bridge\bin\agent-hook.exe`.
 * **Safe Quoting**: Always double-quote executable paths in hook configuration strings.
 * **Non-Destructive Hooks**: Preserve third-party hooks (`herdr`, `rtk`) and update bridge hooks in-place.
@@ -147,9 +147,14 @@ Every pull request and modification MUST satisfy:
 
 ---
 
-## 6. Autonomous Delivery & Multi-Agent Execution (AgentFlow + Meshloop)
+## 6. Delivery
 
-- **AgentFlow SDLC Governance**: Repository lifecycle, work intake, role assignments, authority boundaries, and merge gates are declared in `sdlc.config.json` and `agent-workflow.config.json`. Autonomous delivery follows the confirmed operating agreement (`steering.reviewAndPublicationAuthority: bounded-self-review-with-human-merge`, `executionDistribution: subscription-balanced-v1`).
-- **Meshloop Multi-Agent Workflows**: Complex multi-agent parallel execution is configured via `meshloop.toml`. Meshloop operates daemonlessly on demand (`/meshloop:plan`, `/meshloop:run`, `/meshloop:accept`), executing role DAG tasks across isolated Git worktrees (`.meshloop-worktrees/*`) with native verification (`cargo test --workspace`) and station harnesses (`codex`, `claude`, `grok`).
-- **Coexistence Contract**: AgentFlow governs macro SDLC phase intake and publication/merge authority, while Meshloop provides micro-orchestration for parallel multi-agent worker trees. Telemetry from both systems traces back via standard W3C context propagation into `agent-otel-bridge`.
+Link each pull request to the issue that defines its scope. Work in a separate branch and worktree. Record the checks run and their results in the pull request. The maintainer owns merge and release approval.
 
+Run the repository build and test gate before opening the pull request.
+
+```powershell
+pwsh -NoProfile -File scripts/verify.ps1
+```
+
+Keep the product quality checks in section 4. Use the subgroup home to coordinate work and apply its review procedure when the workspace is available. The [Backlog.md board](backlog/config.yml) holds work items linked to [product work packages](docs/BACKLOG.md) and their issues.
