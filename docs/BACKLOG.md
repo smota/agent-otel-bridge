@@ -1,5 +1,7 @@
 # AOB MVP backlog
 
+Use the [Backlog.md board](../backlog/config.yml) for actionable items and dependency status. The plan below records the original work packages and approval conditions.
+
 Origin: cross-product council, 2026-11-11. **Status: approved 2026-11-11.**
 This records the agent-otel-bridge (AOB) portion of the family MVP plan. Execution, captures,
 and merges follow the decisions and approval conditions below.
