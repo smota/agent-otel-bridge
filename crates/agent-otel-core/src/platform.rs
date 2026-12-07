@@ -91,7 +91,7 @@ impl PlatformDescriptor for ClaudeCodeDescriptor {
         2
     }
     fn pre_tool_response(&self) -> HookResponse {
-        HookResponse::AllowJson
+        HookResponse::EmptyJson
     }
 }
 

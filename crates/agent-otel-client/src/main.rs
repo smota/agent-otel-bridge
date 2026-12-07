@@ -128,7 +128,7 @@ const CLIENT_MAPPINGS: &[ClientMapping] = &[
         aliases: &["claude", "claude-code", "claudecode"],
         wire_id: 2,
         #[cfg(not(target_os = "linux"))]
-        allow_pre_tool: true,
+        allow_pre_tool: false,
     },
     ClientMapping {
         aliases: &["codex", "openai", "codex-cli"],

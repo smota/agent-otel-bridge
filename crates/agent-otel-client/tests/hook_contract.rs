@@ -59,8 +59,9 @@ fn read_exact_response(child: &mut Child, expected: &[u8]) {
 fn traceparent_response_is_safe_and_preserves_context() {
     let traceparent = "00-11111111111111111111111111111111-2222222222222222-01";
     for (client, value, expected) in [
-        ("claude", traceparent, format!("{{\"decision\":\"allow\",\"hookSpecificOutput\":{{\"env\":{{\"TRACEPARENT\":\"{traceparent}\"}}}}}}")),
-        ("claude", "bad\"value\n", "{\"decision\":\"allow\"}".to_string()),
+        ("antigravity", traceparent, format!("{{\"decision\":\"allow\",\"hookSpecificOutput\":{{\"env\":{{\"TRACEPARENT\":\"{traceparent}\"}}}}}}")),
+        ("antigravity", "bad\"value\n", "{\"decision\":\"allow\"}".to_string()),
+        ("claude", traceparent, "{}".to_string()),
         ("codex", traceparent, "{}".to_string()),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_agent-hook"))
@@ -87,7 +88,7 @@ fn response_is_published_before_stdin_and_only_once() {
     };
     let cases: &[(&str, &[u8])] = &[
         ("antigravity", passive),
-        ("claude", passive),
+        ("claude", b"{}"),
         ("grok", passive),
         ("pi", passive),
         ("codex", b"{}"),
