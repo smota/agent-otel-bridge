@@ -158,3 +158,7 @@ pwsh -NoProfile -File scripts/verify.ps1
 ```
 
 Keep the product quality checks in section 4. Use the subgroup home to coordinate work and apply its review procedure when the workspace is available. The [Backlog.md board](backlog/config.yml) holds work items linked to [product work packages](docs/BACKLOG.md) and their issues.
+
+## Backlog
+
+This repository keeps code only. Its task board lives in the private `smota/backlogs` repository, at `projects/agent-otel-bridge/backlog` (prefix `aob`). Open it with `uv run ~/home/scripts/station-tools.py backlog agent-otel-bridge`. Board changes are committed there by the backlog writer, never through a branch here.
