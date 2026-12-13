@@ -1,164 +1,102 @@
-# AGENTS.md: Architectural Invariants, Design Constraints, & Guidelines for AI Agents
+# Agent OTel Bridge
 
-> **Audience**: Autonomous AI coding agents (Google Antigravity, Claude Code, OpenAI Codex CLI, xAI Grok, Pi [pi.dev]), human core contributors, and automated reviewers.  
-> **Repository**: `smota/agent-otel-bridge`  
-> **Status**: Active & Enforced  
+## Purpose
 
----
+Agent OTel Bridge gives developers and operators live visibility into AI CLI activity through
+OpenTelemetry. It turns lifecycle events into portable traces and metrics while keeping
+telemetry out of the way of the agent's work.
 
-## 1. System Mission & Core Invariants
+## Domain
 
-`agent-otel-bridge` is the high-performance OpenTelemetry observability bridge for AI CLI agent harnesses. Because it executes on the **synchronous hot-path of agent lifecycle hooks**, strict engineering constraints apply to every code modification.
+- **Lifecycle hook.** A harness invokes the native client synchronously. The client forwards
+  the event over local IPC and exits successfully. Its watchdog fails open after 3 ms.
+- **Behavioral execution archetype.** Classify tools by behavior, such as search, filtering,
+  or build and test. Keep core modeling independent of any developer's preferred commands.
+- **Telemetry contract.** Use `execute_tool` and `invoke_agent` for tool and agent operations.
+  Preserve existing attributes or provide a deprecated fallback alias. Add no new `gen_ai.*`
+  attributes. Document public fields in the [telemetry dictionary](docs/TELEMETRY_DICTIONARY.md).
 
-### The Non-Negotiable Invariants
-1. **Sub-Millisecond Client Execution**: `agent-hook.exe` MUST execute in **< 1.0 ms**. It is a tiny, static PE32 binary whose sole job is to grab `stdin`, write to the Win32 Named Pipe via Overlapped I/O, and exit with `code 0`.
-2. **Fail-Open Backstop**: The client MUST NEVER block, freeze, or fail an AI agent turn. A dedicated 3ms OS watchdog thread terminates the client with `{}` and `exit 0` if pipe I/O stalls.
-3. **Zero LLM Prompt Pollution**: Distributed tracing context MUST propagate via process environment variables (`$env:TRACEPARENT`). Agents and LLMs must **never** be instructed to append `--traceparent` CLI flags or pollute tool schemas with tracing plumbing.
-4. **Non-Blocking Context Lookup**: The daemon's event path uses workspace-scoped snapshots without filesystem access or waiting for refresh. Misses schedule bounded asynchronous harvesting; events may export with explicitly missing context. Direct harvest latency is diagnostic, not the retired <150 µs release gate. **NEVER spawn external processes (like `git.exe` or `bash`) on the telemetry path.** Validate lookup, freshness and limits against [current acceptance contracts](dev/fleet-smoke/production-path-round.md).
-5. **Preference-Agnostic Tool Modeling**: Never hardcode developer-specific tool choices (`rtk`, `jq`, `bat`, `delta`) in the core engine. All commands are modeled as **Behavioral Execution Archetypes** (`FilterCompressor`, `StructuredParser`, `InspectorDiff`, `SearchRetrieval`, `BuildTestVerify`, `GenericExec`).
-6. **Objective Telemetry Only in Core**: The Rust core engine measures and emits raw facts (`capability.schema_tokens`, `agent.tool.tokens_saved`). Alert thresholds and policy decisions belong in downstream observability platforms (SigNoz, Prometheus).
-7. **Zero Hot-Path Disk I/O**: `agent-hook` MUST NOT read configuration files from disk. Common tool mappings are compiled directly into the binary; custom overrides are cached in-memory by the long-running daemon at startup.
+## Architecture
 
----
+- `agent-otel-client` is the native `agent-hook` entry point. `agent-otel-ipc` owns wire framing
+  and local transport, including Windows overlapped named-pipe I/O.
+- `agent-otel-core` owns event models, classification, workspace context and trace conventions.
+  `agent-otel-daemon` owns ingestion, quota measurement, batching and OTLP export.
+- `agent-otel-cli` owns operator commands and harness adapters. `agent-otel-bench` measures
+  performance. See the [architecture map](docs/ARCHITECTURE.md).
+- For a harness change, follow the [platform provider and conformance guide](CONTRIBUTING.md#4-how-to-add-support-for-a-new-agent-client-harness-eg-hermes).
+  Use descriptors for workspace markers and register quota providers only for installed harnesses.
 
-## 2. Performance SLAs & Hard Boundaries
+## Judgment
 
-All pull requests, features, and refactors MUST respect the following SLAs, continuously verified by `agent-otel-bench`:
+- Prefer an explicitly missing workspace context over delaying an event. Use workspace-scoped
+  snapshots and enqueue bounded asynchronous refresh on a miss. Keep filesystem access and
+  refresh waits off the event path. Follow the [production-path contract](dev/fleet-smoke/production-path-round.md)
+  for freshness, isolation and measurement.
+- Keep the client below 1 ms and the Windows release binary below 300 KB. Retain the 3 ms
+  watchdog, the named-pipe RTT p99 below 3,000 µs, and `parse_slice` throughput above
+  50,000 inputs/s on the defined corpus. Measure parsing, span construction and end-to-end
+  capacity separately. Agree on the workload contract before proposing a new numerical gate.
+- Keep configuration I/O off the hook path and subprocesses off the telemetry event path.
+  Keep Tokio, reqwest, clap and regex engines out of the core and client. Build without `protoc`.
+- Take valid trace context from the payload first, then the hook process's `TRACEPARENT`,
+  then the daemon's documented fallback. Propagate via the environment and honor harness
+  response rules. Keep tracing flags out of agent commands and tracing fields out of tool schemas.
 
-| Boundary / Subsystem | Hard SLA Target | Benchmark Reference | Failure Consequence |
-| :--- | :--- | :--- | :--- |
-| **`agent-hook.exe` Binary Size** | **< 300 KB** | `profile.release.package.agent-otel-client` (opt-level "s", strip, lto) | Bloated process creation time on Windows |
-| **Named Pipe Client RTT (p99)** | **< 3,000 µs** | Observed: `150 µs` (Win32 Overlapped) | Test failure in `ipc_tests` / `agent-otel-bench` |
-| **ProtoJSON Parser Throughput** | **> 50,000 inputs/s** | `parse_slice` only, explicit corpus; span construction measured separately | Parser acceptance failure; does not certify whole-daemon capacity |
-| **Context Lookup / Refresh** | **Zero filesystem work or refresh wait on event path; bounded refresh and correct freshness** | Hit, miss+enqueue and direct-harvest latencies reported separately; [current contracts](dev/fleet-smoke/production-path-round.md) | Context correctness or isolation failure |
-| **Watchdog Deadline** | **3.0 ms** | Dedicated background thread | Watchdog fires, fails open cleanly |
+## Boundaries
 
-Production transformation and end-to-end capacity use distinct measurements of the actual production path. Mixed compatibility-wrapper benchmarks are historical diagnostics, not current parser or daemon gates. A new numerical lookup or whole-daemon target requires an explicit workload contract; a fast cache hit does not retroactively approve historical full-harvest results. Existing release notes retain their original evidence.
+- The bridge owns objective telemetry from hook ingress through OTLP export. Observability
+  operators own alert thresholds and policy. Route requests for thresholds or enforcement to
+  the downstream platform owner and identify any raw bridge signal they need.
+- Maintainers approve changes to scope and public contracts, and approve merges and releases.
+  Get the runtime operator's approval before activating a live installation.
+- Before changing the hook, IPC, daemon, adapters or installation, read the
+  [local runtime contract](docs/local-runtime-contract.md). Preserve third-party hooks, use
+  the canonical absolute hook path with adapter-safe quoting, stage and verify SHA-256 hashes
+  before activation, and record candidate and installed-runtime evidence separately.
 
----
+## Security
 
-## 3. Architecture & Code Guidelines
-
-### 3.1 Crate Architecture & Separation of Concerns
-
-```
-crates/
-├── agent-otel-core      # Domain models, SemConv constants, context harvester, archetype classifier, W3C trace_id.
-├── agent-otel-ipc       # Wire framing, Win32 Overlapped client, Tokio Named Pipe server.
-├── agent-otel-client    # Ultra-lean agent-hook binary (< 300 KB, zero external runtime deps).
-├── agent-otel-daemon    # Background Tokio micro-batcher, OTLP Protobuf exporter, quota monitor.
-├── agent-otel-cli       # Unified developer CLI: start, stop, doctor, hooks, install-hooks, emit-quota.
-└── agent-otel-bench     # Microsecond hardware benchmark suite with JSON/Markdown reporting.
-```
-
-* **No Heavy Dependencies in Core or Client**: `agent-otel-core` and `agent-otel-client` MUST NOT depend on `tokio`, `reqwest`, `clap`, or regex engines. Keep dependencies minimal to guarantee instant compile times and sub-millisecond cold starts.
-* **No `protoc` Requirement**: Protobuf serialization is handled via `prost` with pre-generated structures or minimal handwritten encoders. Contributors must not need `protoc` installed.
-
-### 3.2 Semantic Convention Rules
-* Emit operation names `execute_tool` and `invoke_agent`. Do not add new attributes under `gen_ai.*`. The current attribute set is the bridge's own, not a certified GenAI v1.28 conformance claim.
-  - `execute_tool {tool_name}` for tool executions.
-  - `invoke_agent {agent_name}` for agent orchestrations.
-  - `agent.hook.event`, `agent.step.index`, `agent.execution.mode`.
-* Extended v0.3 attributes:
-  - Context: `workspace.path`, `workspace.project_name`, `workspace.project_root`, `workspace.project_type`, `vcs.system`, `vcs.branch.name`.
-  - Archetypes: `agent.tool.archetype`, `agent.tool.binary`, `agent.tool.pipeline_depth`.
-  - Capabilities: `capability.kind`, `capability.namespace`, `capability.name`, `capability.schema_tokens`.
-  - Lineage: `gen_ai.agent.depth`, `gen_ai.agent.parent_name`, `gen_ai.agent.root_id`, `gen_ai.agent.is_root`. These are project extensions currently emitted under that prefix and must not gain new siblings.
-  - Error categories: `agent.error.category`.
-* **Backward Compatibility**: Never rename or delete an existing attribute constant without providing a deprecated fallback alias.
-
-### 3.3 Multi-Tier Execution Context & Safe VCS Probe
-When harvesting context:
-1. Probe `.git` as a directory or file (worktree pointer).
-2. Read `.git/HEAD` directly:
-   - If `ref: refs/heads/<name>`, extract branch name.
-   - If 40-character hex, treat as detached HEAD commit.
-3. Read `.git/config` for origin URL, **always sanitizing embedded credentials/tokens** (`https://token@...` $\rightarrow$ `https://...`).
-4. If `.git` does not exist, set `vcs.system = "none"` with zero errors or logs.
-
-### 3.4 Cross-Agent W3C Tracing Propagation
-* Ingress: Evaluate in order:
-  1. Explicit `traceparent` payload string.
-  2. `$env:TRACEPARENT`.
-  3. Deterministic fallback hash of conversation ID.
-* Egress:
-  - Context is read from the environment and the hook payload. Agents must not be told to pass `--traceparent` flags or to add tracing fields to tool schemas.
-  - The hook echoes an inbound `TRACEPARENT` and a safe `TRACESTATE` on PreToolUse. It does not mint `00-{trace}-{span}-01`, because it does not parse the hook payload and it does not wait for the daemon.
-
-### 3.5 Local Runtime & Station Installation Contract
-Before changing client, daemon, IPC, hooks, harness adapters, installation, updates, or activation, read the [local runtime contract](docs/local-runtime-contract.md). Verify the affected surfaces and record candidate and installed-runtime evidence separately.
-* **Canonical Path**: Always project absolute `%LOCALAPPDATA%\agent-otel-bridge\bin\agent-hook.exe`.
-* **Safe Quoting**: Always double-quote executable paths in hook configuration strings.
-* **Non-Destructive Hooks**: Preserve third-party hooks (`herdr`, `rtk`) and update bridge hooks in-place.
-* **Atomic Deployment**: Stage and verify SHA-256 hashes with `agent-otel-bridge local install`, and activate using `agent-otel-bridge local install --activate`.
-
-### 3.6 Platform Provider Architecture & Conformance Validation
-* **Decoupled Platform Contracts**: AI harnesses must implement `PlatformDescriptor` (`agent-otel-core`), `PlatformQuotaProvider` (`agent-otel-daemon`), and `ClientAdapter` (`agent-otel-cli`).
-* **Machine-Adaptive Quotas**: Never emit phantom metrics for absent harnesses. Quota discovery must check `is_installed(&home)` before registering local headroom.
-* **Automated Conformance Testing**: All platforms are validated by `PlatformStaticValidator` (ID hygiene, wire tag in `1..=15`, zero collision) and `PlatformDynamicValidator` (wire roundtrip, JSON response, finite quota invariants).
-* **Workspace Discovery via Markers**: Platforms declare `workspace_markers` directly; workspace scanner detects them dynamically without hardcoding paths.
-
----
-
-## 4. Quality & Verification Guardrails
-
-Every pull request and modification MUST satisfy:
-
-1. **Zero Clippy Warnings**:
-   ```powershell
-   cargo clippy --workspace --all-targets -- -D warnings
-   ```
-2. **Strict Code Formatting**:
-   ```powershell
-   cargo fmt --check
-   ```
-3. **100% Test Coverage**:
-   ```powershell
-   cargo test --workspace
-   ```
-4. **Documentation Invariants**:
-   ```powershell
-   cargo doc --workspace --no-deps
-   ```
-5. **Automated Guardrail Verification**:
-   Run the dedicated cross-platform project guardrail check before committing:
-   ```powershell
-   # Cross-platform Cargo alias (Windows, Linux, macOS)
-   cargo guardrails
-
-   # Or via unified CLI binary
-   agent-otel-bridge check-guardrails
-   ```
-
----
-
-## 5. Git Branching & Contribution Workflow
-
-* **`main`**: Production trunk. Protected branch. Releases are tagged from `main` (`v0.1.0`, `v0.2.0`, `v0.3.0`, `v0.4.0`, `v0.5.0`). Direct pushes to `main` are restricted to maintainers for release merges.
-* **Topic Branches**: All changes must be developed on descriptive feature branches:
-  - `feat/<feature-name>`: New capabilities (e.g. `feat/tokenomics-dashboard`).
-  - `fix/<issue-name>`: Bug fixes (e.g. `fix/worktree-detection`).
-  - `docs/<topic>`: Documentation, benchmarks, or guides.
-* **Pull Request Checklist**:
-  - [ ] Code compiles cleanly with 0 warnings on Rust stable.
-  - [ ] `cargo guardrails` passes with all green checks.
-  - [ ] New semantic conventions are documented in `docs/TELEMETRY_DICTIONARY.md`.
-  - [ ] Backward compatibility with existing dashboards is preserved.
-
----
-
-## 6. Delivery
-
-Link each pull request to the issue that defines its scope. Work in a separate branch and worktree. Record the checks run and their results in the pull request. The maintainer owns merge and release approval.
-
-Run the repository build and test gate before opening the pull request.
-
-```powershell
-pwsh -NoProfile -File scripts/verify.ps1
-```
-
-Keep the product quality checks in section 4. Use the subgroup home to coordinate work and apply its review procedure when the workspace is available. The [Backlog.md board](backlog/config.yml) holds work items linked to [product work packages](docs/BACKLOG.md) and their issues.
+- Treat hook payloads and repository metadata as untrusted. Sanitize credentials from VCS
+  origins. Keep credentials and key material out of telemetry, logs and public artifacts.
+- The default Minimal export omits raw errors, content and workspace paths. Keep privacy
+  projection and export allowlists intact. Operators choose the capture mode and destination.
+  See [configuration](docs/CONFIGURATION.md) for opt-in modes and private key provisioning.
 
 ## Backlog
 
-This repository keeps code only. Its task board lives in the private `smota/backlogs` repository, at `projects/agent-otel-bridge/backlog` (prefix `aob`). Open it with `uv run ~/home/scripts/station-tools.py backlog agent-otel-bridge`. Board changes are committed there by the backlog writer, never through a branch here.
+Use [open issues](https://github.com/smota/agent-otel-bridge/issues) for public requests and
+[product work packages](docs/BACKLOG.md) for scope. Use the maintained Backlog.md board for
+current task status if you have access. The backlog writer owns board edits.
+
+## Verify
+
+Run `pwsh -NoProfile -File scripts/verify.ps1` from the checkout with stable Rust, Cargo,
+and PowerShell. It must pass the locked workspace check and tests before opening a PR.
+Also run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo doc --workspace --no-deps`, and `cargo guardrails`. Record results, including any
+failures or skipped checks, in the issue-linked PR from a separate topic branch and worktree.
+
+## Release
+
+Maintainers merge to protected `main` and approve SemVer tags from `main`. Check the
+[tag workflow](.github/workflows/release.yml), [GitHub release assets](https://github.com/smota/agent-otel-bridge/releases)
+and their checksums, and crates.io when publishing there. Verify local activation separately.
+
+## World test
+
+1. **Question** A hook event arrives before its workspace snapshot exists. How should the daemon handle it?
+
+   **Expected answer** Export with explicitly missing context if needed and enqueue a bounded asynchronous refresh of the workspace snapshot. Keep filesystem work and refresh waits off the event path (Judgment).
+
+2. **Question** An operator asks for a hard-coded token alert and for the bridge to block tools over the threshold. Where does that work go?
+
+   **Expected answer** Hand the alert and policy request to the downstream observability platform owner. The bridge emits objective telemetry and can identify the raw signal the owner needs (Boundaries).
+
+3. **Question** A contributor wants raw error text and the full workspace path in the default export to help debug a collector. What should happen?
+
+   **Expected answer** Keep both fields out of Minimal and preserve the projection and allowlists. The operator owns the capture mode and destination and can consult the opt-in configuration (Security).
+
+4. **Question** A payload and the hook environment each provide valid but different trace context. Which wins, and how should tracing cross agent boundaries?
+
+   **Expected answer** Use the valid payload first, then the hook process's `TRACEPARENT` if needed, then the daemon fallback. Propagate through the environment and keep tracing out of agent flags and tool schemas (Judgment).
