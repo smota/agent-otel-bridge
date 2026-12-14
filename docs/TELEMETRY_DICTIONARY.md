@@ -260,6 +260,18 @@ Records inbound trace context; it does not implement spawn-time parent/child lin
 | `gen_ai.agent.root_id` | `string` | Root conversation ID binding the fleet turn | `conv-root-12345` |
 | `gen_ai.agent.is_root` | `bool` | True if root orchestrator span | `true`, `false` |
 
+Factory work-unit fields are available on session and tool spans in all capture modes, including Minimal. The workspace refresh workers resolve the per-worktree Git directory and cache the parsed `info/factory-context.json` by modification time. A cold workspace can emit spans before its snapshot is ready.
+
+| Attribute | Type | Description |
+| :--- | :--- | :--- |
+| `factory.project` | `string` | Factory project slug from the context file. |
+| `factory.task.id` | `string` | Factory task ID. If the file is absent, a leading uppercase task ID in the final branch component can supply this field. |
+| `factory.work_unit.id` | `string` | Work-unit identifier in `project:TASK-ID` form, shared with Factory spans. |
+| `factory.role` | `string` | Factory dispatch role, when present and valid. |
+| `factory.pool` | `string` | Factory routing pool, when present and valid. |
+
+Trace context from the payload takes precedence over the hook process's `TRACEPARENT`. If neither supplies valid context, the daemon uses the verified `work_unit_trace_id` from the workspace snapshot before its normal session and conversation fallbacks. A malformed file supplies no Factory context. A branch-derived task ID alone supplies no trace ID.
+
 #### Opt-in gen_ai_latest_experimental
 
 Unset `OTEL_SEMCONV_STABILITY_OPT_IN` keeps the default names in the tables above. When the value contains the token `gen_ai_latest_experimental`, lineage and VCS attributes use the names below instead. The bridge does not emit both the old and new name for the same value. `agent.step.index` stays. `gen_ai.agent.step_index` is omitted. `gen_ai.response.finish_reasons` is a one-element string array of the raw harness termination string, including `NO_TOOL_CALL`. This opt-in does not control span pairing and does not change duration. Pairing is described in §5.6.
@@ -287,6 +299,8 @@ Replaces ambiguous binary errors with actionable diagnostic categories:
 ### 5.6 Bridge Pipeline Diagnostics
 
 Bridge diagnostics are process-scoped operational facts. Counters are monotonic and cumulative until the daemon restarts; gauges are instantaneous snapshots. Labels use the finite values below. They never contain workspace paths, user identities, trace/span IDs, prompts, payloads, or error messages. Alert thresholds remain a backend policy.
+
+The daemon exports a metrics snapshot at startup and every 15 seconds. Quota snapshot changes trigger an export after a two-second quiet period. A periodic export also includes any pending change.
 
 A paired span's duration is the daemon's observed interval between the two hook deliveries (`PreToolUse` then `PostToolUse`, or `PreInvocation` then `PostInvocation` or `Stop`). It is not a harness CPU timer and must not be treated as a tool-latency SLA measurement. Every span the assembler emits sets `agent.span.paired`: `true` only when a Pre was joined with that later hook, `false` otherwise. Unpaired spans, including `Unknown` events and Pre hooks that expire, are evicted, or never see a match, still have equal start and end. The former synthetic 1 ms interval is no longer emitted. Internal hook execution is measured separately by the candidate observer; that interval is not tool execution time. Native spans with authoritative start/end timestamps retain their own duration semantics.
 

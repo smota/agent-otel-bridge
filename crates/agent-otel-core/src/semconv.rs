@@ -54,6 +54,13 @@ pub const AGENT_DECISION: &str = "agent.decision";
 pub const AGENT_SUCCESS: &str = "agent.success";
 pub const AGENT_EXECUTION_MODE: &str = "agent.execution.mode";
 
+// --- Factory Work Unit ---
+pub const FACTORY_PROJECT: &str = "factory.project";
+pub const FACTORY_TASK_ID: &str = "factory.task.id";
+pub const FACTORY_WORK_UNIT_ID: &str = "factory.work_unit.id";
+pub const FACTORY_ROLE: &str = "factory.role";
+pub const FACTORY_POOL: &str = "factory.pool";
+
 // --- Git Workspace Intelligence ---
 pub const AGENT_GIT_LINES_ADDED: &str = "agent.git.lines_added";
 pub const AGENT_GIT_LINES_DELETED: &str = "agent.git.lines_deleted";

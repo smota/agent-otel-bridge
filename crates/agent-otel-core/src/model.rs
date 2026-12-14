@@ -412,6 +412,10 @@ pub struct AgentHookInput {
     #[serde(alias = "workspace_path", alias = "workspacePath", default)]
     pub workspace_path: Option<String>,
 
+    /// Native hook directory used when no explicit workspace is supplied.
+    #[serde(rename = "cwd", skip_serializing, default)]
+    pub hook_cwd: Option<String>,
+
     #[serde(alias = "project_name", alias = "projectName", default)]
     pub project_name: Option<String>,
 
