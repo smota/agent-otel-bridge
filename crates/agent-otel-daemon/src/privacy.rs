@@ -12,7 +12,10 @@ use crate::config::WorkspacePathMode;
 use crate::pseudonym_key::PseudonymKey;
 use agent_otel_core::model::AgentHookInput;
 use agent_otel_core::otlp::{kv_string, ResolvedSpanMetadata};
-use agent_otel_core::semconv::{AGENT_CAPTURE_MODE, AGENT_ERROR_CATEGORY, ERROR_TYPE};
+use agent_otel_core::semconv::{
+    AGENT_CAPTURE_MODE, AGENT_ERROR_CATEGORY, ERROR_TYPE, FACTORY_POOL, FACTORY_PROJECT,
+    FACTORY_ROLE, FACTORY_TASK_ID, FACTORY_WORK_UNIT_ID,
+};
 use opentelemetry_proto::tonic::common::v1::any_value;
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::{status::StatusCode, Span};
@@ -637,7 +640,7 @@ fn scrub_query_string(query: &str) -> String {
     }
 }
 
-fn is_secret_token_literal(s: &str) -> bool {
+pub(crate) fn is_secret_token_literal(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     lower.starts_with("ghp_")
         || lower.starts_with("gho_")
@@ -1280,6 +1283,11 @@ pub fn project_span(span: &mut Span, mode: CaptureMode) {
 
 /// Reviewed Minimal span vocabulary. New attributes require an explicit privacy decision.
 const MINIMAL_SPAN_KEYS: &[&str] = &[
+    FACTORY_PROJECT,
+    FACTORY_TASK_ID,
+    FACTORY_WORK_UNIT_ID,
+    FACTORY_ROLE,
+    FACTORY_POOL,
     "agent.session.link_id",
     "agent.session.unlinked_reason",
     "gen_ai.operation.name",

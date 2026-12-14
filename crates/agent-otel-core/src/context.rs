@@ -4,11 +4,13 @@
  */
 
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const DEFAULT_CONTEXT_MAX_ANCESTORS: usize = 15;
 pub const DEFAULT_CONTEXT_MAX_FILE_BYTES: usize = 64 * 1024;
@@ -74,6 +76,41 @@ pub struct WorkspaceContext {
     pub vcs_branch: Option<String>,
     pub vcs_commit: Option<String>,
     pub vcs_worktree: Option<bool>,
+    #[serde(skip)]
+    pub factory: Option<FactoryContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactoryContext {
+    pub project: Option<FactoryLabel>,
+    pub task_id: FactoryLabel,
+    pub trace_id: Option<[u8; 16]>,
+    pub role: Option<FactoryLabel>,
+    pub pool: Option<FactoryLabel>,
+}
+
+// Keep identifiers inline so the daemon's snapshot byte accounting includes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactoryLabel {
+    bytes: [u8; 64],
+    len: u8,
+}
+
+impl FactoryLabel {
+    fn new(value: &str) -> Option<Self> {
+        let mut bytes = [0; 64];
+        bytes
+            .get_mut(..value.len())?
+            .copy_from_slice(value.as_bytes());
+        Some(Self {
+            bytes,
+            len: value.len() as u8,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("validated factory label")
+    }
 }
 
 impl WorkspaceContext {
@@ -123,6 +160,7 @@ impl WorkspaceContext {
             ctx.vcs_branch = vcs.branch;
             ctx.vcs_commit = vcs.commit;
             ctx.vcs_worktree = Some(vcs.is_worktree);
+            ctx.factory = vcs.factory;
         } else {
             ctx.vcs_system = Some("none".to_string());
         }
@@ -230,6 +268,7 @@ struct GitProbeResult {
     branch: Option<String>,
     commit: Option<String>,
     is_worktree: bool,
+    factory: Option<FactoryContext>,
 }
 
 fn probe_git_metadata(
@@ -353,7 +392,155 @@ fn read_git_dir(
         }
     }
 
+    result.factory = harvest_factory_context(git_dir, result.branch.as_deref(), limits, budget);
     result
+}
+
+#[derive(Deserialize)]
+struct FactoryContextFile {
+    schema_version: Option<u32>,
+    project: String,
+    task_id: String,
+    work_unit_trace_id: String,
+    role: Option<String>,
+    pool: Option<String>,
+}
+
+impl FactoryContextFile {
+    fn validate(self) -> Option<FactoryContext> {
+        if self.schema_version.is_some_and(|version| version != 1)
+            || self.project.len() > 63
+            || !self
+                .project
+                .starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+            || !self
+                .project
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        {
+            return None;
+        }
+        let task_id =
+            FactoryLabel::new(task_prefix(&self.task_id).filter(|id| *id == self.task_id)?)?;
+        // Factory defines the work unit by project and task. Check the same
+        // digest before allowing a repository to select an exported trace ID.
+        let digest = Sha256::digest(format!("factory:task:{}:{}", self.project, self.task_id));
+        let mut trace_id = [0; 16];
+        trace_id.copy_from_slice(&digest[..16]);
+        if trace_id == [0; 16] {
+            trace_id[15] = 1;
+        }
+        if self.work_unit_trace_id != format!("{:032x}", u128::from_be_bytes(trace_id)) {
+            return None;
+        }
+        Some(FactoryContext {
+            project: FactoryLabel::new(&self.project),
+            task_id,
+            trace_id: Some(trace_id),
+            role: self.role.as_deref().and_then(routing_label),
+            pool: self.pool.as_deref().and_then(routing_label),
+        })
+    }
+}
+
+fn routing_label(value: &str) -> Option<FactoryLabel> {
+    if !value.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        return None;
+    }
+    FactoryLabel::new(value)
+}
+
+fn task_prefix(value: &str) -> Option<&str> {
+    let (project, number) = value.split_once('-')?;
+    if !project.starts_with(|c: char| c.is_ascii_uppercase())
+        || !project
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
+        return None;
+    }
+    let end = number
+        .bytes()
+        .take_while(|c| c.is_ascii_digit() || *c == b'.')
+        .count();
+    let (sequence, suffix) = number.split_at(end);
+    if sequence.split('.').any(str::is_empty) || !(suffix.is_empty() || suffix.starts_with('-')) {
+        return None;
+    }
+    Some(&value[..project.len() + 1 + end])
+}
+
+struct CachedFactoryFile {
+    modified: SystemTime,
+    context: Option<FactoryContext>,
+}
+
+// Each refresh worker caches a bounded number of parsed files. No filesystem
+// call holds a shared lock, and the transform only sees the published snapshot.
+thread_local! {
+    static FACTORY_FILES: RefCell<HashMap<PathBuf, CachedFactoryFile>> = RefCell::default();
+}
+
+fn harvest_factory_context(
+    git_dir: &Path,
+    branch: Option<&str>,
+    limits: HarvestLimits,
+    budget: &HarvestBudget,
+) -> Option<FactoryContext> {
+    if !budget.available() {
+        return None;
+    }
+    let path = git_dir.join("info/factory-context.json");
+    let metadata = match fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            FACTORY_FILES.with(|cache| cache.borrow_mut().remove(&path));
+            let task = task_prefix(branch?.rsplit('/').next()?)?;
+            return Some(FactoryContext {
+                project: None,
+                task_id: FactoryLabel::new(task)?,
+                trace_id: None,
+                role: None,
+                pool: None,
+            });
+        }
+        Err(_) => return None,
+    };
+    if !metadata.is_file() || metadata.len() > limits.max_file_bytes as u64 {
+        return None;
+    }
+    let modified = metadata.modified().ok();
+    if let Some(context) = FACTORY_FILES.with(|cache| {
+        let cache = cache.borrow();
+        let entry = cache.get(&path)?;
+        (Some(entry.modified) == modified).then(|| entry.context.clone())
+    }) {
+        return context;
+    }
+    let text = read_text_limited(&path, limits.max_file_bytes, budget)?;
+    let context = serde_json::from_str::<FactoryContextFile>(&text)
+        .ok()
+        .and_then(FactoryContextFile::validate);
+    if let Some(modified) = modified {
+        FACTORY_FILES.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= 128 && !cache.contains_key(&path) {
+                cache.clear();
+            }
+            cache.insert(
+                path,
+                CachedFactoryFile {
+                    modified,
+                    context: context.clone(),
+                },
+            );
+        });
+    }
+    context
 }
 
 fn read_text_limited(path: &Path, max_file_bytes: usize, budget: &HarvestBudget) -> Option<String> {
@@ -462,6 +649,84 @@ pub fn harvest_user_email() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_factory_file(path: &Path, contents: &str, seconds: u64) {
+        fs::write(path, contents).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    #[test]
+    fn factory_file_is_refreshed_on_mtime_change_and_removal() {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let workspace =
+            std::env::temp_dir().join(format!("aob-factory-{}-{nonce}", std::process::id()));
+        let git_dir = workspace.join(".git");
+        fs::create_dir_all(git_dir.join("info")).unwrap();
+        fs::write(
+            git_dir.join("HEAD"),
+            "ref: refs/heads/work/AOB-11.2-cadence\n",
+        )
+        .unwrap();
+        let path = git_dir.join("info/factory-context.json");
+        let harvest = || {
+            WorkspaceContext::harvest_from_dir_with_limits(
+                &workspace,
+                HarvestLimits {
+                    budget: Duration::from_secs(2),
+                    ..Default::default()
+                },
+            )
+            .context
+            .factory
+        };
+        let branch = harvest().unwrap();
+        assert_eq!(branch.task_id.as_str(), "AOB-11.2");
+        assert_eq!(branch.project, None);
+        assert_eq!(branch.trace_id, None);
+
+        const CONTEXT: &str = r#"{"schema_version":1,"project":"agent-otel-bridge","task_id":"AOB-11","work_unit_trace_id":"f51430be8665e4a8f17050c44c59745f","role":"builder","pool":"openai_subscription"}"#;
+        const FIRST_MTIME: u64 = 1_700_000_000;
+        write_factory_file(&path, CONTEXT, FIRST_MTIME);
+        let initial = harvest().unwrap();
+        assert_eq!(initial.task_id.as_str(), "AOB-11");
+        assert_eq!(initial.role.as_ref().unwrap().as_str(), "builder");
+
+        let changed = CONTEXT.replace("builder", "hardReview");
+        write_factory_file(&path, &changed, FIRST_MTIME);
+        assert_eq!(harvest().unwrap(), initial);
+        write_factory_file(&path, &changed, FIRST_MTIME + 2);
+        assert_eq!(harvest().unwrap().role.unwrap().as_str(), "hardReview");
+
+        write_factory_file(&path, "{", FIRST_MTIME + 4);
+        assert_eq!(harvest(), None);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(harvest().unwrap(), branch);
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[test]
+    fn branch_fallback_requires_a_bounded_uppercase_task_prefix() {
+        assert_eq!(task_prefix("AOB-11"), Some("AOB-11"));
+        assert_eq!(task_prefix("AOB2-11.2-fix"), Some("AOB2-11.2"));
+        for branch in [
+            "main",
+            "aob-11",
+            "AOB-11x",
+            "AOB-11..2",
+            "AOB-١",
+            "AOB--fix",
+        ] {
+            assert_eq!(task_prefix(branch), None);
+        }
+    }
 
     #[test]
     fn test_harvest_current() {

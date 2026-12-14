@@ -5,9 +5,14 @@
 
 use crate::config::WorkspacePathMode;
 use crate::context_cache::{ContextCache, ContextState};
-use crate::privacy::{project_input_and_metadata, project_span, CaptureMode};
+use crate::privacy::{
+    is_secret_token_literal, project_input_and_metadata, project_span, CaptureMode,
+};
 use agent_otel_core::model::{AgentHookInput, ClientKind, ExecutionMode, HookEvent};
 use agent_otel_core::otlp::{build_span_from_resolved, kv_int, kv_string, ResolvedSpanMetadata};
+use agent_otel_core::semconv::{
+    FACTORY_POOL, FACTORY_PROJECT, FACTORY_ROLE, FACTORY_TASK_ID, FACTORY_WORK_UNIT_ID,
+};
 use agent_otel_core::trace_id::resolve_trace_context;
 use agent_otel_ipc::frame::{decode_context_payload, MsgType, WireHeader};
 use opentelemetry_proto::tonic::trace::v1::Span;
@@ -161,6 +166,10 @@ pub fn production_transform_with_session_link(
         decode_wire_payload(msg_type, payload).ok_or(TransformError::InvalidEnvelope)?;
 
     let mut input = AgentHookInput::parse_slice(bytes).map_err(|_| TransformError::InvalidJson)?;
+    let hook_cwd = input.hook_cwd.take();
+    if input.workspace_path.is_none() && input.workspace_paths.as_ref().is_none_or(Vec::is_empty) {
+        input.workspace_path = hook_cwd.filter(|path| std::path::Path::new(path).is_absolute());
+    }
 
     let mut event = HookEvent::from_wire(header.event_id);
     if event == HookEvent::Unknown {
@@ -183,6 +192,8 @@ pub fn production_transform_with_session_link(
     let link = crate::session_link::resolve(session_link, header.client_id, &input);
     let pairing_identity =
         crate::span_assembler::PairingIdentity::from_input(header.client_id, event, &input);
+    let lookup = contexts.lookup(&input, now_instant);
+    let factory = lookup.context.as_ref().and_then(|ctx| ctx.factory.as_ref());
     let mut context = resolve_trace_context(
         input.traceparent.as_deref(),
         traceparent,
@@ -192,15 +203,18 @@ pub fn production_transform_with_session_link(
     // explicit payload context still precedes transported source-process context.
     let mut trace_fallback_unkeyed = false;
     if context.parent_span_id.is_none() {
-        if let Some(trace_id) = link.fallback_trace_id.or_else(|| {
-            pseudonym_key.map(|key| key.trace_fallback(input.conversation_id.as_deref()))
-        }) {
+        if let Some(trace_id) = factory
+            .and_then(|context| context.trace_id)
+            .or(link.fallback_trace_id)
+            .or_else(|| {
+                pseudonym_key.map(|key| key.trace_fallback(input.conversation_id.as_deref()))
+            })
+        {
             context.trace_id = trace_id;
         } else {
             trace_fallback_unkeyed = true;
         }
     }
-    let lookup = contexts.lookup(&input, now_instant);
     input.normalize_with_context(lookup.context.as_ref());
 
     let provided = lookup.context.is_none()
@@ -273,6 +287,33 @@ pub fn production_transform_with_session_link(
         span.attributes.retain(|kv| kv.key != "gen_ai.agent.name");
     }
     link.stamp(&mut span);
+    if let Some(factory) = factory.filter(|context| {
+        !is_secret_token_literal(context.task_id.as_str())
+            && context
+                .project
+                .as_ref()
+                .is_none_or(|project| !is_secret_token_literal(project.as_str()))
+    }) {
+        let task = factory.task_id.as_str();
+        span.attributes.push(kv_string(FACTORY_TASK_ID, task));
+        if let Some(project) = &factory.project {
+            let project = project.as_str();
+            span.attributes.push(kv_string(FACTORY_PROJECT, project));
+            span.attributes.push(kv_string(
+                FACTORY_WORK_UNIT_ID,
+                &format!("{project}:{task}"),
+            ));
+        }
+        for (key, value) in [(FACTORY_ROLE, &factory.role), (FACTORY_POOL, &factory.pool)] {
+            if let Some(value) = value
+                .as_ref()
+                .map(|value| value.as_str())
+                .filter(|value| !is_secret_token_literal(value))
+            {
+                span.attributes.push(kv_string(key, value));
+            }
+        }
+    }
     project_span(&mut span, capture_mode);
 
     Ok(ProductionTransformOutcome {

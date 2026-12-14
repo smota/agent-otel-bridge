@@ -16,8 +16,41 @@ use agent_otel_ipc::frame::MsgType;
 use agent_otel_ipc::server::{IngressFrame, IngressLimits, IngressStats};
 use std::sync::{atomic::Ordering, Arc};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
+
+const METRICS_PERIOD: Duration = Duration::from_secs(15);
+const METRICS_DEBOUNCE: Duration = Duration::from_secs(2);
+
+fn metrics_interval() -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(METRICS_PERIOD);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval
+}
+
+/// A periodic flush also consumes any pending quota change.
+async fn wait_for_metrics_export<T>(
+    interval: &mut tokio::time::Interval,
+    updates: &mut watch::Receiver<T>,
+) -> bool {
+    let timer = tokio::time::sleep(METRICS_DEBOUNCE);
+    tokio::pin!(timer);
+    let mut pending = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = interval.tick() => return true,
+            changed = updates.changed() => {
+                if changed.is_err() {
+                    return false;
+                }
+                pending = true;
+                timer.as_mut().reset(tokio::time::Instant::now() + METRICS_DEBOUNCE);
+            }
+            _ = &mut timer, if pending => return true,
+        }
+    }
+}
 
 pub struct Daemon {
     config: DaemonConfig,
@@ -131,13 +164,8 @@ impl Daemon {
         let metrics_resource = self.config.resource();
         let metrics_semconv_opt_in = self.config.gen_ai_latest_experimental;
         let mut metrics = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    changed = metrics_rx.changed() => { if changed.is_err() { break; } },
-                    _ = interval.tick() => {},
-                }
+            let mut interval = metrics_interval();
+            while wait_for_metrics_export(&mut interval, &mut metrics_rx).await {
                 let mut request = metrics_rx.borrow_and_update().clone().unwrap_or_else(|| {
                     agent_otel_core::quota::build_multi_quota_metrics_request_opts(
                         metrics_resource.clone(),
@@ -571,6 +599,53 @@ async fn enqueue_shutdown_spans(
     }
     if let Some(ready) = batch.take() {
         queue.enqueue_until(ready, deadline).await;
+    }
+}
+
+#[cfg(test)]
+mod metrics_cadence_tests {
+    use super::*;
+    use tokio::time::{sleep, timeout, Instant};
+
+    #[tokio::test]
+    async fn metrics_flush_at_startup_and_every_fifteen_seconds() {
+        let (_sender, mut updates) = watch::channel(0);
+        let start = Instant::now();
+        let mut interval = metrics_interval();
+        assert!(wait_for_metrics_export(&mut interval, &mut updates).await);
+        assert_eq!(interval.period(), Duration::from_secs(15));
+        assert!(timeout(
+            Duration::from_secs(18),
+            wait_for_metrics_export(&mut interval, &mut updates)
+        )
+        .await
+        .unwrap());
+        assert!(start.elapsed() >= Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    async fn changed_snapshots_flush_two_seconds_after_the_last_update() {
+        let (sender, mut updates) = watch::channel(0);
+        let mut interval = metrics_interval();
+        assert!(wait_for_metrics_export(&mut interval, &mut updates).await);
+        sender.send(1).unwrap();
+        let send_again = async {
+            sleep(Duration::from_millis(250)).await;
+            sender.send(2).unwrap();
+            Instant::now()
+        };
+        let (flushed, last_change) = tokio::join!(
+            timeout(
+                Duration::from_secs(5),
+                wait_for_metrics_export(&mut interval, &mut updates)
+            ),
+            send_again,
+        );
+        assert!(flushed.unwrap());
+        assert!(last_change.elapsed() >= Duration::from_secs(2));
+        assert_eq!(*updates.borrow_and_update(), 2);
+        drop(sender);
+        assert!(!wait_for_metrics_export(&mut interval, &mut updates).await);
     }
 }
 

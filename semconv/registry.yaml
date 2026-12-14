@@ -489,6 +489,36 @@ groups:
         brief: "Legacy step index."
         examples: [0]
 
+  - id: registry.factory.work_unit
+    type: attribute_group
+    brief: "Factory work-unit identifiers exported on bridge spans."
+    attributes:
+      - id: factory.project
+        type: string
+        stability: development
+        brief: "Factory project slug."
+        examples: ['agent-otel-bridge']
+      - id: factory.task.id
+        type: string
+        stability: development
+        brief: "Factory task identifier."
+        examples: ['AOB-11']
+      - id: factory.work_unit.id
+        type: string
+        stability: development
+        brief: "Factory project and task identifier separated by a colon."
+        examples: ['agent-otel-bridge:AOB-11']
+      - id: factory.role
+        type: string
+        stability: development
+        brief: "Factory dispatch role."
+        examples: ['builder']
+      - id: factory.pool
+        type: string
+        stability: development
+        brief: "Factory routing pool."
+        examples: ['openai_subscription']
+
   - id: metric.agent.bridge.events.default
     type: metric
     metric_name: agent.bridge.events.total
